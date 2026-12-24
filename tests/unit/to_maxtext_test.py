@@ -14,11 +14,17 @@
 
 """Tests for to_maxtext.py"""
 
+import contextlib
+import json
+import os
+import struct
+import tempfile
 import threading
 import types
 import unittest
 from unittest import mock
 from absl.testing import absltest
+import jax
 import jax.numpy as jnp
 import ml_dtypes
 import numpy as np
@@ -33,6 +39,7 @@ except ImportError:
 
 pytestmark = [pytest.mark.decoupled_target]
 
+from maxtext.checkpoint_conversion import to_maxtext
 from maxtext.checkpoint_conversion.to_maxtext import (
     _build_multi_axis_stacked_tensor,
     _build_single_axis_stacked_tensor,
@@ -41,6 +48,8 @@ from maxtext.checkpoint_conversion.to_maxtext import (
     _param_save_dtype,
     resolve_scale_key,
 )
+from maxtext.checkpoint_conversion.utils import dequantize
+from maxtext.checkpoint_conversion.utils.dequantize import dequantize_fp8_scale_inv
 from maxtext.checkpoint_conversion.utils import utils as conversion_utils
 from maxtext.checkpoint_conversion.utils.utils import (
     load_hf_dict_from_transformers,
@@ -174,8 +183,6 @@ class ParamSaveDtypeTest(unittest.TestCase):
     self.assertEqual(proj_out.dtype, ml_dtypes.bfloat16)
 
   def test_load_orbax_checkpoint_preserves_full_precision_keys(self):
-    import tempfile  # pylint: disable=import-outside-toplevel
-
     fp32_vals = np.array([47.3456789, -16.061234], dtype=np.float32)
     ckpt_tree = {
         "params": {
@@ -250,9 +257,6 @@ class DeepSeekDequantizeTest(unittest.TestCase):
   def test_non_quantized_tensors_keep_dtype(self):
     if torch is None:
       self.skipTest("torch not available")
-    import json  # pylint: disable=import-outside-toplevel
-    import os  # pylint: disable=import-outside-toplevel
-    import tempfile  # pylint: disable=import-outside-toplevel
     from safetensors.torch import load_file, save_file  # pylint: disable=import-outside-toplevel
     from maxtext.checkpoint_conversion.standalone_scripts import deepseek_dequantize  # pylint: disable=import-outside-toplevel
 
@@ -414,8 +418,6 @@ class SaveWeightsToCheckpointTest(unittest.TestCase):
 
   def _save_real(self, config):
     """Runs save_weights_to_checkpoint end-to-end into a temp dir and returns build_context's concurrent GB."""
-    import tempfile  # pylint: disable=import-outside-toplevel
-
     build_ctx = conversion_utils.checkpointing.checkpoint_context.build_context
     with (
         tempfile.TemporaryDirectory() as tmp_dir,
@@ -449,6 +451,827 @@ class SaveWeightsToCheckpointTest(unittest.TestCase):
     for config in (None, types.SimpleNamespace(), types.SimpleNamespace(checkpoint_storage_concurrent_gb=None)):
       with self.subTest(config=config):
         self.assertEqual(self._save_real(config), 96)
+
+
+def _write_raw_safetensors(path: str, tensors: dict[str, tuple[str, np.ndarray]]) -> None:
+  """Writes a minimal safetensors file from raw `(dtype_code, array)` pairs without requiring torch."""
+  header = {}
+  chunks = []
+  offset = 0
+  for name, (dtype_code, arr) in tensors.items():
+    raw = np.ascontiguousarray(arr).tobytes()
+    header[name] = {"dtype": dtype_code, "shape": list(arr.shape), "data_offsets": [offset, offset + len(raw)]}
+    chunks.append(raw)
+    offset += len(raw)
+  header_bytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
+  with open(path, "wb") as f:
+    f.write(struct.pack("<Q", len(header_bytes)))
+    f.write(header_bytes)
+    for chunk in chunks:
+      f.write(chunk)
+
+
+class CheckpointShardPathValidationTest(unittest.TestCase):
+  """Tests shard path validation, Hub blob-store handling, and bounded SafeTensors reads."""
+
+  def test_lexical_and_local_shard_path_validation(self):
+    # pylint: disable=protected-access
+    tensors = {"layers.0.weight": ("F32", np.ones((2, 2), dtype=np.float32))}
+    with tempfile.TemporaryDirectory() as tmpdir:
+      single_dir = os.path.join(tmpdir, "single")
+      os.makedirs(single_dir)
+      single_path = os.path.join(single_dir, "model.safetensors")
+      _write_raw_safetensors(single_path, tensors)
+
+      for bad in ("", None, 123, ["a"], "foo\x00.safetensors", "/etc/passwd", "\\abs\\shard", "a\\b.safetensors"):
+        with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "non-empty relative path"):
+          conversion_utils.validate_local_shard_path(bad, single_dir)
+      for bad in (".", "./", "a/./b.safetensors", "a//b.safetensors", "../escape.safetensors", "a/../../b.safetensors"):
+        with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "not allowed"):
+          conversion_utils.validate_local_shard_path(bad, single_dir)
+      for bad in ("C:foo.safetensors", "C:/foo.safetensors", "sub/C:foo.safetensors"):
+        with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "drive-prefix"):
+          conversion_utils.validate_local_shard_path(bad, single_dir)
+      with self.assertRaisesRegex(ValueError, r"must end with '\.safetensors'"):
+        conversion_utils.validate_relative_shard_path("config.json", require_safetensors=True)
+
+      # Non-existent paths fail when must_exist=True and resolve inside local_dir when must_exist=False.
+      with self.assertRaisesRegex(ValueError, "does not exist"):
+        conversion_utils.validate_local_shard_path("missing.safetensors", single_dir, require_safetensors=True)
+      staged = conversion_utils.validate_local_shard_path(
+          "sub/new.safetensors", single_dir, require_safetensors=True, must_exist=False
+      )
+      self.assertEqual(staged, os.path.join(os.path.realpath(single_dir), "sub", "new.safetensors"))
+
+      os.symlink(".", os.path.join(single_dir, "self.safetensors"))
+      with self.assertRaisesRegex(ValueError, "escapes"):
+        conversion_utils.validate_local_shard_path("self.safetensors", single_dir)
+      os.makedirs(os.path.join(single_dir, "subdir"))
+      with self.assertRaisesRegex(ValueError, "regular file"):
+        conversion_utils.validate_local_shard_path("subdir", single_dir)
+
+      # Local paths are re-validated (not cached); remote downloads are cached and validated before download.
+      local_loader = to_maxtext.LazyHFLoader(single_dir, token=None)
+      local_loader.get_tensor("layers.0.weight")
+      self.assertEqual(local_loader._local_shard_paths, {})
+      with (
+          mock.patch.object(to_maxtext, "list_repo_files", return_value=["model.safetensors"]),
+          mock.patch.object(to_maxtext, "hf_hub_download", return_value=single_path) as dl_spy,
+      ):
+        remote = to_maxtext.LazyHFLoader("org/repo", token=None)
+        remote.get_tensor("layers.0.weight")
+        remote.get_tensor("layers.0.weight")
+        self.assertEqual(dl_spy.call_count, 1)
+        for bad_remote in ("", ".", 123, ["a.safetensors"], {}, "foo\x00bar.safetensors", "config.json"):
+          with self.subTest(bad_remote=bad_remote), self.assertRaisesRegex(ValueError, "Invalid checkpoint shard path"):
+            remote._resolve_shard_path(bad_remote)
+        self.assertEqual(dl_spy.call_count, 1)
+
+      # Escaping shard symlinks are rejected across lazy, eager, index, and passthrough loaders.
+      escape_dir = os.path.join(tmpdir, "escape")
+      os.makedirs(escape_dir)
+      os.symlink(single_path, os.path.join(escape_dir, "model.safetensors"))
+      with self.assertRaisesRegex(ValueError, "escapes"):
+        to_maxtext.LazyHFLoader(escape_dir, token=None).get_tensor("layers.0.weight")
+      with self.assertRaisesRegex(ValueError, "escapes"):
+        conversion_utils.load_hf_dict_from_safetensors(escape_dir, token=None, revision=None, framework="np")
+      with self.assertRaisesRegex(ValueError, "escapes"):
+        conversion_utils.load_passthrough_hf_weights_by_prefix(escape_dir, ("layers.",))
+
+      bad_remote_idx = os.path.join(tmpdir, "bad_remote.index.json")
+      with open(bad_remote_idx, "w", encoding="utf-8") as f:
+        json.dump({"weight_map": {"layers.0.weight": "../escape.safetensors"}}, f)
+      with (
+          mock.patch.object(conversion_utils, "hf_hub_download", return_value=bad_remote_idx) as pass_dl,
+          self.assertRaisesRegex(ValueError, "not allowed"),
+      ):
+        conversion_utils.load_passthrough_hf_weights_by_prefix("org/bad", ("layers.",))
+      self.assertEqual(pass_dl.call_count, 1)
+
+      idx_path = os.path.join(tmpdir, "model.safetensors.index.json")
+      with open(idx_path, "w", encoding="utf-8") as f:
+        json.dump({"weight_map": {"layers.0.weight": "model.safetensors"}}, f)
+      escape_idx_dir = os.path.join(tmpdir, "escape_idx")
+      os.makedirs(escape_idx_dir)
+      os.symlink(idx_path, os.path.join(escape_idx_dir, "model.safetensors.index.json"))
+      with self.assertRaisesRegex(ValueError, "escapes"):
+        to_maxtext.LazyHFLoader(escape_idx_dir, token=None)
+
+      bad_idx_dir = os.path.join(tmpdir, "bad_idx")
+      os.makedirs(bad_idx_dir)
+      for payload, pattern in (("[]", "JSON object"), ('{"weight_map": []}', "weight_map")):
+        with open(os.path.join(bad_idx_dir, "model.safetensors.index.json"), "w", encoding="utf-8") as f:
+          f.write(payload)
+        with self.subTest(payload=payload), self.assertRaisesRegex(ValueError, pattern):
+          to_maxtext.LazyHFLoader(bad_idx_dir, token=None)
+    # pylint: enable=protected-access
+
+  def test_hf_hub_blobs_and_shared_blob_store(self):
+    tensors = {"layers.0.weight": ("F32", np.ones((2, 2), dtype=np.float32))}
+    with tempfile.TemporaryDirectory() as tmpdir:
+      outside = os.path.join(tmpdir, "outside.safetensors")
+      _write_raw_safetensors(outside, tensors)
+
+      hub_root = os.path.join(tmpdir, "hub")
+      repo_dir = os.path.join(hub_root, "models--org--demo")
+      blobs_dir = os.path.join(repo_dir, "blobs")
+      snap_dir = os.path.join(repo_dir, "snapshots", "rev1")
+      talker_dir = os.path.join(snap_dir, "talker")
+      os.makedirs(blobs_dir)
+      os.makedirs(talker_dir)
+      blob_file = os.path.join(blobs_dir, "sha256deadbeef")
+      _write_raw_safetensors(blob_file, tensors)
+      os.symlink("../../blobs/sha256deadbeef", os.path.join(snap_dir, "model.safetensors"))
+      os.symlink("../../../blobs/sha256deadbeef", os.path.join(talker_dir, "model.safetensors"))
+      os.symlink(outside, os.path.join(snap_dir, "outside.safetensors"))
+      self.assertEqual(
+          conversion_utils.validate_local_shard_path("model.safetensors", snap_dir), os.path.realpath(blob_file)
+      )
+      self.assertEqual(
+          conversion_utils.validate_local_shard_path("model.safetensors", talker_dir), os.path.realpath(blob_file)
+      )
+      with self.assertRaisesRegex(ValueError, "escapes"):
+        conversion_utils.validate_local_shard_path("outside.safetensors", snap_dir)
+      # Reject staging target into blobs/ when must_exist=False.
+      with self.assertRaisesRegex(ValueError, "escapes"):
+        conversion_utils.validate_local_shard_path("model.safetensors", snap_dir, must_exist=False)
+
+      # Reject nested subdirectory entries and `.incomplete` files inside repo blobs/.
+      nested_dir = os.path.join(blobs_dir, "sub")
+      os.makedirs(nested_dir)
+      nested_file = os.path.join(nested_dir, "blob")
+      _write_raw_safetensors(nested_file, tensors)
+      os.symlink("../../blobs/sub/blob", os.path.join(snap_dir, "nested.safetensors"))
+      inc_file = os.path.join(blobs_dir, "etag.incomplete")
+      _write_raw_safetensors(inc_file, tensors)
+      os.symlink("../../blobs/etag.incomplete", os.path.join(snap_dir, "inc.safetensors"))
+      for name in ("nested.safetensors", "inc.safetensors"):
+        with self.subTest(name=name), self.assertRaisesRegex(ValueError, "escapes"):
+          conversion_utils.validate_local_shard_path(name, snap_dir)
+
+      # Reject symlinked blobs/ directory (even when accessed via a symlinked checkpoint root) and bare `models--`.
+      sym_repo = os.path.join(tmpdir, "unpacked", "models--x")
+      sym_snap = os.path.join(sym_repo, "snapshots", "rev1")
+      os.makedirs(sym_snap)
+      os.symlink(tmpdir, os.path.join(sym_repo, "blobs"))
+      os.symlink(outside, os.path.join(sym_snap, "model.safetensors"))
+      alias_ckpt = os.path.join(tmpdir, "unpacked", "ckpt")
+      os.symlink(sym_snap, alias_ckpt)
+      with self.assertRaisesRegex(ValueError, "escapes"):
+        conversion_utils.validate_local_shard_path("model.safetensors", alias_ckpt)
+
+      bare_repo = os.path.join(tmpdir, "bare", "models--")
+      bare_blobs = os.path.join(bare_repo, "blobs")
+      bare_snap = os.path.join(bare_repo, "snapshots", "rev1")
+      os.makedirs(bare_blobs)
+      os.makedirs(bare_snap)
+      _write_raw_safetensors(os.path.join(bare_blobs, "etag"), tensors)
+      os.symlink("../../blobs/etag", os.path.join(bare_snap, "model.safetensors"))
+      with self.assertRaisesRegex(ValueError, "escapes"):
+        conversion_utils.validate_local_shard_path("model.safetensors", bare_snap)
+
+      # Allow two-hop huggingface_hub v1 shared blob store only when marked and routed through repo blobs/.
+      xet_hash = "ab" + "0123456789abcdef" * 3 + "0123456789abcd"
+      shared_dir = os.path.join(hub_root, "blobs")
+      prefix_dir = os.path.join(shared_dir, "ab")
+      os.makedirs(prefix_dir)
+      shared_file = os.path.join(prefix_dir, xet_hash)
+      _write_raw_safetensors(shared_file, tensors)
+      hop1 = os.path.join(blobs_dir, "etag_xet")
+      os.symlink(f"../../blobs/ab/{xet_hash}", hop1)
+      os.symlink("../../blobs/etag_xet", os.path.join(snap_dir, "xet.safetensors"))
+      os.symlink(f"../../../blobs/ab/{xet_hash}", os.path.join(snap_dir, "direct_xet.safetensors"))
+      # Unmarked shared blobs dir is rejected.
+      with self.assertRaisesRegex(ValueError, "escapes"):
+        conversion_utils.validate_local_shard_path("xet.safetensors", snap_dir)
+      # Adding the regular marker file permits two-hop xet.safetensors, while a direct link stays rejected.
+      marker = os.path.join(shared_dir, ".huggingface-shared-blobs")
+      with open(marker, "w", encoding="utf-8") as f:
+        f.write("1\n")
+      self.assertEqual(
+          conversion_utils.validate_local_shard_path("xet.safetensors", snap_dir), os.path.realpath(shared_file)
+      )
+      with self.assertRaisesRegex(ValueError, "escapes"):
+        conversion_utils.validate_local_shard_path("direct_xet.safetensors", snap_dir)
+
+  def test_read_safetensors_bounds_nofollow_and_malformed_inputs(self):
+    with tempfile.TemporaryDirectory() as tmpdir:
+      valid = os.path.join(tmpdir, "valid.safetensors")
+      _write_raw_safetensors(valid, {"x": ("F32", np.array([1.0, 2.0], dtype=np.float32))})
+      np.testing.assert_array_equal(conversion_utils.read_safetensor_slice(valid, "x"), np.array([1.0, 2.0]))
+
+      if hasattr(os, "O_NOFOLLOW"):
+        link = os.path.join(tmpdir, "link.safetensors")
+        os.symlink(valid, link)
+        with self.assertRaisesRegex(ValueError, "regular file"):
+          conversion_utils.read_safetensor_slice(link, "x", follow_symlinks=False)
+
+      with self.assertRaisesRegex(ValueError, "metadata"):
+        conversion_utils.read_safetensor_slice(valid, "__metadata__")
+
+      for name, raw_bytes, pattern in (
+          ("short.safetensors", b"\x01\x02", "header length"),
+          ("zero.safetensors", struct.pack("<Q", 0), "header length"),
+          ("huge.safetensors", struct.pack("<Q", 999999) + b"{}", "header length"),
+      ):
+        bad_file = os.path.join(tmpdir, name)
+        with open(bad_file, "wb") as f:
+          f.write(raw_bytes)
+        with self.subTest(bad_file=name), self.assertRaisesRegex(ValueError, pattern):
+          conversion_utils.read_safetensor_slice(bad_file, "x")
+
+      # UTF-16 header and deeply nested JSON raise ValueError (not Unicode/RecursionError).
+      utf16_hdr = json.dumps({"x": {"dtype": "U8", "shape": [1], "data_offsets": [0, 1]}}).encode("utf-16")
+      utf16_file = os.path.join(tmpdir, "utf16.safetensors")
+      with open(utf16_file, "wb") as f:
+        f.write(struct.pack("<Q", len(utf16_hdr)) + utf16_hdr + b"\x00")
+      with self.assertRaisesRegex(ValueError, "header JSON"):
+        conversion_utils.read_safetensor_slice(utf16_file, "x")
+
+      # Patch json.loads because CPython's C-stack recursion threshold varies across Python versions.
+      nested_idx = os.path.join(tmpdir, "nested.index.json")
+      with open(nested_idx, "wb") as f:
+        f.write(b"{}")
+      with (
+          mock.patch.object(conversion_utils.json, "loads", side_effect=RecursionError("depth")),
+          self.assertRaisesRegex(ValueError, "index JSON"),
+      ):
+        conversion_utils.read_safetensors_index_weight_map(nested_idx, "nested.index.json")
+      with (
+          mock.patch.object(conversion_utils.json, "loads", side_effect=RecursionError("depth")),
+          self.assertRaisesRegex(ValueError, "header JSON"),
+      ):
+        conversion_utils.read_safetensor_slice(valid, "x")
+
+      # Unknown dtype, out-of-bounds offsets, excessive rank, and oversized dimension raise ValueError concisely.
+      cases = [
+          ("bad_dtype.safetensors", {"x": {"dtype": "F4", "shape": [2], "data_offsets": [0, 2]}}, "Unsupported"),
+          ("bad_off.safetensors", {"x": {"dtype": "U8", "shape": [2], "data_offsets": [2, 1]}}, "Out-of-bounds"),
+          ("bad_rank.safetensors", {"x": {"dtype": "U8", "shape": [1] * 65, "data_offsets": [0, 1]}}, "shape"),
+          ("big_dim.safetensors", {"x": {"dtype": "U8", "shape": [10**4000, 0], "data_offsets": [0, 0]}}, "shape"),
+      ]
+      for name, hdr_obj, pattern in cases:
+        bad_file = os.path.join(tmpdir, name)
+        hdr = json.dumps(hdr_obj).encode("utf-8")
+        with open(bad_file, "wb") as f:
+          f.write(struct.pack("<Q", len(hdr)) + hdr + b"\x00\x00")
+        with self.subTest(bad_file=name), self.assertRaisesRegex(ValueError, pattern) as cm:
+          conversion_utils.read_safetensor_slice(bad_file, "x")
+        self.assertLess(len(str(cm.exception)), 500)
+
+      if hasattr(os, "mkfifo"):
+        fifo_path = os.path.join(tmpdir, "pipe.safetensors")
+        os.mkfifo(fifo_path)
+        with self.assertRaisesRegex(ValueError, "regular file"):
+          conversion_utils.read_safetensor_slice(fifo_path, "x")
+
+
+class Glm5Fp8ScaleInvDequantTest(unittest.TestCase):
+  """Tests block-wise FP8 `weight_scale_inv` dequantization for GLM-5 checkpoints."""
+
+  def test_dequantize_fp8_scale_inv_partial_exact_3d_and_validation(self):
+    # Partial trailing blocks (130 x 129 -> 2 x 2 blocks) and interior block boundaries.
+    weight = np.ones((130, 129), dtype=ml_dtypes.float8_e4m3fn)
+    scale = np.array([[2.0, 3.0], [4.0, 5.0]], dtype=np.float32)
+    out = dequantize_fp8_scale_inv(weight, scale)
+    self.assertEqual(out.dtype, np.float32)
+    self.assertEqual(out.shape, (130, 129))
+    self.assertEqual(out[0, 0], 2.0)
+    self.assertEqual(out[127, 127], 2.0)
+    self.assertEqual(out[127, 128], 3.0)
+    self.assertEqual(out[128, 127], 4.0)
+    self.assertEqual(out[129, 128], 5.0)
+
+    # Exact multiple path (reshape broadcast) with 3D leading dimension and 0-size axis.
+    weight_3d = np.full((2, 128, 256), 1.5, dtype=ml_dtypes.float8_e4m3fn)
+    scale_3d = np.array([[[1.0, 2.0]], [[3.0, 4.0]]], dtype=np.float32)
+    out_3d = dequantize_fp8_scale_inv(weight_3d, scale_3d)
+    self.assertEqual(out_3d.shape, (2, 128, 256))
+    self.assertEqual(out_3d[0, 0, 127], 1.5)
+    self.assertEqual(out_3d[0, 0, 128], 3.0)
+    self.assertEqual(out_3d[1, 127, 255], 6.0)
+    empty_out = dequantize_fp8_scale_inv(
+        np.empty((0, 128), dtype=ml_dtypes.float8_e4m3fn), np.empty((0, 1), dtype=np.float32)
+    )
+    self.assertEqual(empty_out.shape, (0, 128))
+    self.assertEqual(empty_out.dtype, np.float32)
+    # Zero-size non-multiple trailing shapes return immediately without allocating index arrays.
+    for w_shape, s_shape in (
+        ((0, 10**11 + 1), (0, -(-(10**11 + 1) // 128))),
+        ((10**11 + 1, 0), (-(-(10**11 + 1) // 128), 0)),
+        ((0, 1, 10**11 + 1), (0, 1, -(-(10**11 + 1) // 128))),
+    ):
+      with self.subTest(empty_shape=w_shape):
+        res = dequantize_fp8_scale_inv(
+            np.empty(w_shape, dtype=ml_dtypes.float8_e4m3fn), np.empty(s_shape, dtype=np.float32)
+        )
+        self.assertEqual((res.shape, res.dtype), (w_shape, np.float32))
+
+    # 3D partial trailing blocks across multiple row and column tiles (including mid-block splits).
+    for shape, tile_elems in (((2, 5, 3), 18), ((2, 3, 5), 6)):
+      with (
+          self.subTest(tiled_shape=shape, tile_elems=tile_elems),
+          mock.patch.object(dequantize, "_FP8_DEQUANT_TILE_ELEMS", tile_elems),
+      ):
+        lead, rows, cols = shape
+        w_t = ((np.arange(lead * rows * cols, dtype=np.float32).reshape(shape) % 7) - 3.0).astype(ml_dtypes.float8_e4m3fn)
+        s_shape = (lead, -(-rows // 2), -(-cols // 2))
+        s_t = np.arange(1, int(np.prod(s_shape)) + 1, dtype=np.float32).reshape(s_shape) * np.float32(0.25)
+        out_t = dequantize_fp8_scale_inv(w_t, s_t, block_size=(2, 2))
+        expected_t = w_t.astype(np.float32) * np.repeat(np.repeat(s_t, 2, axis=-2), 2, axis=-1)[..., :rows, :cols]
+        np.testing.assert_allclose(out_t, expected_t, rtol=1e-6, atol=0.0)
+
+    # Single non-divisible axis, asymmetric block_size, non-constant weights, and non-float32 scale dtype.
+    single_axis_w = np.arange(1, 128 * 129 + 1, dtype=np.float32).reshape(128, 129) % 7 + 0.5
+    single_axis_fp8 = single_axis_w.astype(ml_dtypes.float8_e4m3fn)
+    single_axis_s = np.array([[2.0, 0.5]], dtype=np.float16)
+    single_axis_out = dequantize_fp8_scale_inv(single_axis_fp8, single_axis_s)
+    expected_sa = single_axis_fp8.astype(np.float32).copy()
+    expected_sa[:, :128] *= 2.0
+    expected_sa[:, 128:] *= 0.5
+    np.testing.assert_allclose(single_axis_out, expected_sa, rtol=1e-6, atol=0.0)
+
+    asym_w = np.array([[1.0, 2.0, 3.0, 4.0, 5.0], [2.0, 1.0, 4.0, 3.0, 6.0], [0.5, 1.5, 2.5, 3.0, 4.0]]).astype(
+        ml_dtypes.float8_e4m3fn
+    )
+    asym_s = np.array([[2.0, 0.5], [4.0, 1.5]], dtype=ml_dtypes.bfloat16)
+    asym_out = dequantize_fp8_scale_inv(asym_w, asym_s, block_size=(2, 4))
+    expected_asym = asym_w.astype(np.float32) * np.array(
+        [[2.0, 2.0, 2.0, 2.0, 0.5], [2.0, 2.0, 2.0, 2.0, 0.5], [4.0, 4.0, 4.0, 4.0, 1.5]], dtype=np.float32
+    )
+    np.testing.assert_allclose(asym_out, expected_asym, rtol=1e-6, atol=0.0)
+
+    with self.assertRaisesRegex(ValueError, "weight_scale_inv shape"):
+      dequantize_fp8_scale_inv(weight, np.ones((1, 2), dtype=np.float32))
+    with self.assertRaisesRegex(ValueError, "weight_scale_inv shape"):
+      dequantize_fp8_scale_inv(weight, np.ones((1, 2, 2), dtype=np.float32))
+    with self.assertRaisesRegex(ValueError, "at least 2 dimensions"):
+      dequantize_fp8_scale_inv(np.ones((4,), dtype=ml_dtypes.float8_e4m3fn), np.ones((1,), dtype=np.float32))
+    with self.assertRaisesRegex(ValueError, "Expected float8_e4m3fn weight"):
+      dequantize_fp8_scale_inv(np.ones((128, 128), dtype=np.float32), np.ones((1, 1), dtype=np.float32))
+    with self.assertRaisesRegex(ValueError, "Expected floating-point weight_scale_inv"):
+      dequantize_fp8_scale_inv(weight, np.full((2, 2), 127, dtype=np.uint8))
+    for bad_bs in ((0, 128), (-1, 128), (True, 128), (128.0, 128), (128,)):
+      with self.subTest(block_size=bad_bs), self.assertRaisesRegex(ValueError, "block_size"):
+        dequantize_fp8_scale_inv(weight, scale, block_size=bad_bs)
+
+  def test_fp8_scale_inv_getter_contract_dtypes_and_mismatches(self):
+    # pylint: disable=protected-access
+    exact_scale = np.float32(0.1234567)  # Not representable in bfloat16; catches dropped dtype="float32".
+    store = {
+        "layer.q.weight": np.full((128, 128), 2.0, dtype=ml_dtypes.float8_e4m3fn),
+        "layer.q.weight_scale_inv": np.array([[exact_scale]], dtype=np.float32),
+        "layer.norm.weight": np.array([1.25], dtype=np.float32),
+        "layer.bias": np.array([0.75], dtype=np.float32),
+        "layer.unscaled_fp8.weight": np.ones((4, 4), dtype=ml_dtypes.float8_e4m3fn),
+        "layer.unscaled_e5m2": np.ones((4, 4), dtype=ml_dtypes.float8_e5m2),
+        "layer.unscaled_e8m0": np.ones((4, 4), dtype=ml_dtypes.float8_e8m0fnu),
+        "layer.bf16_with_scale.weight": np.ones((128, 128), dtype=ml_dtypes.bfloat16),
+        "layer.bf16_with_scale.weight_scale_inv": np.array([[2.0]], dtype=np.float32),
+        "layer.u8_scale.weight": np.ones((128, 128), dtype=ml_dtypes.float8_e4m3fn),
+        "layer.u8_scale.weight_scale_inv": np.array([[127]], dtype=np.uint8),
+    }
+    if hasattr(ml_dtypes, "float8_e4m3fnuz"):
+      store["layer.unscaled_fnuz.weight"] = np.ones((4, 4), dtype=ml_dtypes.float8_e4m3fnuz)
+    unmapped_dtypes = {"layer.unmapped.weight": "F8_E4M3FNUZ"}
+    calls = []
+
+    def raw_getter(key, dtype=None):
+      calls.append((key, dtype))
+      arr = store[key]
+      effective = dtype if dtype is not None else "bfloat16"
+      if effective == "float32":
+        return arr.astype(np.float32)
+      if effective == "float8_e4m3fn":
+        # Mirrors _convert_tensor_to_numpy: preserves float8_e4m3fn/bfloat16/float32 without casting bf16 -> fp8.
+        return arr
+      return arr.astype(ml_dtypes.bfloat16)
+
+    def get_raw_dtype(key):
+      if key in unmapped_dtypes:
+        return unmapped_dtypes[key]
+      return store[key].dtype if key in store else None
+
+    getter_bf16 = to_maxtext._block_dequantizing_getter(
+        raw_getter, store.__contains__, "bfloat16", get_raw_dtype, to_maxtext._FP8_SCALE_INV_DEQUANT_SPEC
+    )
+
+    q_f32 = getter_bf16("layer.q.weight", dtype="float32")
+    self.assertEqual(q_f32.dtype, np.float32)
+    np.testing.assert_allclose(q_f32, np.float32(2.0) * exact_scale, rtol=1e-7, atol=0.0)
+    self.assertEqual(calls[-2:], [("layer.q.weight", "float8_e4m3fn"), ("layer.q.weight_scale_inv", "float32")])
+
+    q_bf16 = getter_bf16("layer.q.weight", dtype=DType.BFLOAT16)
+    self.assertEqual(q_bf16.dtype, ml_dtypes.bfloat16)
+    np.testing.assert_allclose(q_bf16.astype(np.float32), np.float32(2.0 * exact_scale), rtol=1e-2)
+
+    norm_f32 = getter_bf16("layer.norm.weight", dtype="float32")
+    self.assertEqual(norm_f32.dtype, np.float32)
+    self.assertEqual(calls[-1], ("layer.norm.weight", "float32"))
+    bias = getter_bf16("layer.bias")
+    self.assertEqual(bias.dtype, ml_dtypes.bfloat16)
+    self.assertEqual(calls[-1], ("layer.bias", None))
+
+    bad_targets = (
+        "float16",
+        "float8_e4m3fn",
+        DType.FLOAT8_E4M3FN,
+        ml_dtypes.float8_e4m3fn,
+        jnp.float8_e4m3fn,
+        "int8",
+        "object",
+    )
+    for bad_target in bad_targets:
+      with self.subTest(bad_target=bad_target), self.assertRaisesRegex(ValueError, "cannot be saved as"):
+        getter_bf16("layer.q.weight", dtype=bad_target)
+    with self.assertRaisesRegex(ValueError, "unsupported target dtype"):
+      getter_bf16("layer.q.weight", dtype="not_a_dtype")
+    getter_fp8 = to_maxtext._block_dequantizing_getter(
+        raw_getter, store.__contains__, "float8_e4m3fn", get_raw_dtype, to_maxtext._FP8_SCALE_INV_DEQUANT_SPEC
+    )
+    with self.assertRaisesRegex(ValueError, "cannot be saved as"):
+      getter_fp8("layer.q.weight")
+
+    with self.assertRaisesRegex(ValueError, "missing sibling layer.unscaled_fp8.weight_scale_inv"):
+      getter_bf16("layer.unscaled_fp8.weight")
+    with self.assertRaisesRegex(ValueError, r"non-'\.weight' float8_e5m2"):
+      getter_bf16("layer.unscaled_e5m2")
+    with self.assertRaisesRegex(ValueError, r"non-'\.weight' float8_e8m0fnu"):
+      getter_bf16("layer.unscaled_e8m0")
+    if hasattr(ml_dtypes, "float8_e4m3fnuz"):
+      with self.assertRaisesRegex(ValueError, "missing sibling layer.unscaled_fnuz.weight_scale_inv"):
+        getter_bf16("layer.unscaled_fnuz.weight")
+    with self.assertRaisesRegex(ValueError, "unsupported unmapped tensor dtype 'F8_E4M3FNUZ'"):
+      getter_bf16("layer.unmapped.weight")
+    with self.assertRaisesRegex(ValueError, "expected float8_e4m3fn"):
+      getter_bf16("layer.bf16_with_scale.weight")
+    with self.assertRaisesRegex(ValueError, r"float16, bfloat16, float32, or float64"):
+      getter_bf16("layer.u8_scale.weight")
+
+    # `_array_np_dtype` distinguishes unmapped dtype strings from absent objects and covers torch custom floats.
+    self.assertEqual(to_maxtext._array_np_dtype(types.SimpleNamespace(dtype="custom_fp")), "custom_fp")
+    self.assertIsNone(to_maxtext._array_np_dtype(object()))
+    if torch is not None:
+      self.assertEqual(to_maxtext._array_np_dtype(torch.zeros((1,), dtype=torch.bfloat16)), np.dtype(ml_dtypes.bfloat16))
+      self.assertEqual(
+          to_maxtext._array_np_dtype(torch.zeros((1,), dtype=torch.float32).to(torch.float8_e4m3fn)),
+          np.dtype(ml_dtypes.float8_e4m3fn),
+      )
+      for dt_name in ("float8_e5m2", "float8_e4m3fnuz"):
+        if hasattr(torch, dt_name):
+          t_fp8 = torch.zeros((1,), dtype=torch.float32).to(getattr(torch, dt_name))
+          ml_dt = getattr(ml_dtypes, dt_name, None)
+          expected = np.dtype(ml_dt) if ml_dt is not None else str(t_fp8.dtype)
+          self.assertEqual(to_maxtext._array_np_dtype(t_fp8), expected)
+      self.assertEqual(to_maxtext._array_np_dtype(torch.zeros((1,), dtype=torch.float32)), np.dtype(np.float32))
+
+    # Missing key without sibling scale delegates to raw_getter so index-share fallback can run.
+    with self.assertRaises(KeyError):
+      getter_bf16("layer.missing.weight")
+    # pylint: enable=protected-access
+
+  def test_lazy_hf_loader_tensor_specs_caching_and_torchless_fp8(self):
+    # pylint: disable=protected-access
+    tensors = {
+        "layer.q.weight": ("F8_E4M3", np.full((128, 128), 2.0, dtype=ml_dtypes.float8_e4m3fn)),
+        "layer.q.weight_scale_inv": ("F32", np.array([[0.5]], dtype=np.float32)),
+        "layer.norm.weight": ("F32", np.array([1.25], dtype=np.float32)),
+        "layer.bias_f16": ("F16", np.array([0.75], dtype=np.float16)),
+        "layer.bf16": ("BF16", np.array([0.5], dtype=ml_dtypes.bfloat16)),
+        "layer.ids": ("I32", np.array([7], dtype=np.int32)),
+    }
+    with tempfile.TemporaryDirectory() as tmpdir:
+      single_dir = os.path.join(tmpdir, "single")
+      os.makedirs(single_dir)
+      single_path = os.path.join(single_dir, "model.safetensors")
+      _write_raw_safetensors(single_path, tensors)
+
+      loader = to_maxtext.LazyHFLoader(single_dir, token=None, save_dtype="bfloat16")
+      with mock.patch.object(to_maxtext, "safe_open", wraps=to_maxtext.safe_open) as open_spy:
+        specs = loader.tensor_specs()
+        self.assertEqual(specs["layer.q.weight"], ((128, 128), np.dtype(ml_dtypes.float8_e4m3fn)))
+        self.assertEqual(specs["layer.q.weight_scale_inv"], ((1, 1), np.dtype(np.float32)))
+        self.assertEqual(
+            loader.tensor_specs(("layer.q.weight", "layer.missing.weight")),
+            {"layer.q.weight": ((128, 128), np.dtype(ml_dtypes.float8_e4m3fn))},
+        )
+        self.assertTrue(to_maxtext._loader_has_key(loader, "layer.q.weight_scale_inv"))
+        self.assertFalse(to_maxtext._loader_has_key(loader, "layer.missing.weight"))
+        self.assertIsNone(to_maxtext._loader_raw_dtype(loader, "layer.missing.weight"))
+        self.assertEqual(open_spy.call_count, 1)
+      self.assertEqual(loader._local_shard_paths, {})
+
+      # Unmapped SafeTensors dtype codes (e.g. C64, supported by safetensors but absent from _RAW_SAFETENSORS_DTYPES)
+      # are returned as raw strings instead of None.
+      unmapped_dir = os.path.join(tmpdir, "unmapped")
+      os.makedirs(unmapped_dir)
+      _write_raw_safetensors(
+          os.path.join(unmapped_dir, "model.safetensors"),
+          {"layer.c64.weight": ("C64", np.ones((4,), dtype=np.complex64))},
+      )
+      unmapped_loader = to_maxtext.LazyHFLoader(unmapped_dir, token=None, save_dtype="bfloat16")
+      self.assertEqual(unmapped_loader.tensor_specs(), {"layer.c64.weight": ((4,), "C64")})
+      has_key_u, get_dt_u = to_maxtext._make_key_metadata_accessors(unmapped_loader, None)
+      unmapped_getter = to_maxtext._block_dequantizing_getter(
+          unmapped_loader.get_tensor, has_key_u, "bfloat16", get_dt_u, to_maxtext._FP8_SCALE_INV_DEQUANT_SPEC
+      )
+      with self.assertRaisesRegex(ValueError, "unsupported unmapped tensor dtype 'C64'"):
+        unmapped_getter("layer.c64.weight")
+
+      # Torch-less LazyHFLoader.get_tensor must read F8_E4M3 via read_safetensor_slice when is_ds41=False.
+      with mock.patch.object(to_maxtext, "torch", None):
+        raw_fp8 = loader.get_tensor("layer.q.weight", dtype="float8_e4m3fn")
+        self.assertEqual(raw_fp8.dtype, np.dtype(ml_dtypes.float8_e4m3fn))
+        # Default save_dtype="bfloat16" casts ml_dtypes FP8 floats to bfloat16 (not missed by np.issubdtype).
+        self.assertEqual(loader.get_tensor("layer.q.weight").dtype, ml_dtypes.bfloat16)
+        has_key_s, get_dt_s = to_maxtext._make_key_metadata_accessors(loader, None)
+        getter = to_maxtext._block_dequantizing_getter(
+            loader.get_tensor, has_key_s, "bfloat16", get_dt_s, to_maxtext._FP8_SCALE_INV_DEQUANT_SPEC
+        )
+        np.testing.assert_allclose(getter("layer.q.weight").astype(np.float32), 1.0)
+        # Non-FP8 floating tensors cast to bfloat16 under save_dtype="bfloat16"; ints and explicit f32 stay untouched.
+        self.assertEqual(loader.get_tensor("layer.norm.weight").dtype, ml_dtypes.bfloat16)
+        self.assertEqual(loader.get_tensor("layer.bias_f16").dtype, ml_dtypes.bfloat16)
+        self.assertEqual(loader.get_tensor("layer.bf16").dtype, ml_dtypes.bfloat16)
+        self.assertEqual(loader.get_tensor("layer.ids").dtype, np.int32)
+        self.assertEqual(loader.get_tensor("layer.norm.weight", dtype="float32").dtype, np.float32)
+      # Default _convert_tensor_to_numpy(arr, "bfloat16", is_ds41=False) keeps legacy passthrough identity.
+      arr_f32 = np.array([1.25, -2.5], dtype=np.float32)
+      self.assertIs(_convert_tensor_to_numpy(arr_f32, save_dtype="bfloat16", is_ds41=False), arr_f32)
+
+      # Multi-shard indexed checkpoint: key lookup opens 0 shards, filtered tensor_specs opens only the requested shard.
+      idx_dir = os.path.join(tmpdir, "indexed")
+      os.makedirs(idx_dir)
+      s1 = "model-00001-of-00002.safetensors"
+      s2 = "model-00002-of-00002.safetensors"
+      _write_raw_safetensors(os.path.join(idx_dir, s1), {"layer.q.weight": tensors["layer.q.weight"]})
+      _write_raw_safetensors(os.path.join(idx_dir, s2), {"layer.q.weight_scale_inv": tensors["layer.q.weight_scale_inv"]})
+      with open(os.path.join(idx_dir, "model.safetensors.index.json"), "w", encoding="utf-8") as f:
+        json.dump({"weight_map": {"layer.q.weight": s1, "layer.q.weight_scale_inv": s2}}, f)
+      idx_loader = to_maxtext.LazyHFLoader(idx_dir, token=None, save_dtype="bfloat16")
+      with mock.patch.object(to_maxtext, "safe_open", wraps=to_maxtext.safe_open) as idx_open_spy:
+        self.assertTrue(to_maxtext._loader_has_key(idx_loader, "layer.q.weight_scale_inv"))
+        self.assertFalse(to_maxtext._loader_has_key(idx_loader, "layer.absent.weight"))
+        self.assertEqual(idx_open_spy.call_count, 0)
+        self.assertEqual(
+            idx_loader.tensor_specs(("layer.q.weight",)),
+            {"layer.q.weight": ((128, 128), np.dtype(ml_dtypes.float8_e4m3fn))},
+        )
+        self.assertEqual(idx_open_spy.call_count, 1)
+        self.assertEqual(
+            idx_loader.tensor_specs(),
+            {
+                "layer.q.weight": ((128, 128), np.dtype(ml_dtypes.float8_e4m3fn)),
+                "layer.q.weight_scale_inv": ((1, 1), np.dtype(np.float32)),
+            },
+        )
+        self.assertEqual(idx_open_spy.call_count, 2)
+
+      escape_idx_dir = os.path.join(tmpdir, "escape_idx")
+      os.makedirs(escape_idx_dir)
+      os.symlink(
+          os.path.join(idx_dir, "model.safetensors.index.json"),
+          os.path.join(escape_idx_dir, "model.safetensors.index.json"),
+      )
+      with self.assertRaisesRegex(ValueError, "escapes"):
+        to_maxtext._read_eager_checkpoint_keys(escape_idx_dir)
+
+      # Remote single-file checkpoint downloads once across repeated tensor_specs calls.
+      with (
+          mock.patch.object(to_maxtext, "list_repo_files", return_value=["model.safetensors"]),
+          mock.patch.object(to_maxtext, "hf_hub_download", return_value=single_path) as dl_spy,
+      ):
+        remote_loader = to_maxtext.LazyHFLoader("org/repo", token=None, save_dtype="bfloat16")
+        self.assertIn("layer.q.weight", remote_loader.tensor_specs())
+        self.assertEqual(remote_loader.tensor_specs(("layer.nope",)), {})
+        self.assertEqual(dl_spy.call_count, 1)
+    # pylint: enable=protected-access
+
+  def test_main_wires_fp8_scale_inv_for_glm5_lazy_eager_and_rejects_fp8_upfront(self):
+    mt_key = "params-decoder-layers_0-q"
+    tensors = {
+        "layer.q.weight": ("F8_E4M3", np.full((128, 128), 2.0, dtype=ml_dtypes.float8_e4m3fn)),
+        "layer.q.weight_scale_inv": ("F32", np.array([[0.25]], dtype=np.float32)),
+        "layer.norm.weight": ("F32", np.full((128, 128), 1.5, dtype=np.float32)),
+        "model.layers.1.self_attn.indexer.wq_b.weight": ("F8_E4M3", np.ones((128, 128), dtype=ml_dtypes.float8_e4m3fn)),
+        "model.layers.1.self_attn.indexer.wq_b.weight_scale_inv": ("F32", np.array([[0.5]], dtype=np.float32)),
+        "model.layers.2.self_attn.indexer.wq_b.weight": ("F8_E4M3", np.ones((128, 128), dtype=ml_dtypes.float8_e4m3fn)),
+        "model.layers.2.self_attn.indexer.wq_b.weight_scale_inv": ("F32", np.ones((2, 2), dtype=np.float32)),
+    }
+    fake_hf_cfg = types.SimpleNamespace(to_dict=lambda: {})
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+      hf_dir = os.path.join(tmpdir, "hf")
+      os.makedirs(hf_dir)
+      shard_name = "model-00001-of-00001.safetensors"
+      _write_raw_safetensors(os.path.join(hf_dir, shard_name), tensors)
+      with open(os.path.join(hf_dir, "model.safetensors.index.json"), "w", encoding="utf-8") as f:
+        json.dump({"weight_map": {k: shard_name for k in tensors}}, f)
+
+      last_info_calls = []
+
+      def _run(
+          model_name,
+          lazy,
+          save_dtype="bfloat16",
+          hf_key="layer.q.weight",
+          use_index_share=False,
+          torch_none=True,
+          model_dir=hf_dir,
+      ):
+        captured = []
+        last_info_calls.clear()
+        fake_cfg = types.SimpleNamespace(
+            model_name=model_name,
+            base_output_directory=os.path.join(tmpdir, "out"),
+            run_name="test",
+            hf_access_token=None,
+            hf_lora_adapter_path="",
+            load_parameters_path="",
+            use_multimodal=False,
+            use_index_share=use_index_share,
+            index_share_pattern="FFSS",
+            num_decoder_layers=4,
+            scan_layers=False,
+            checkpoint_storage_use_ocdbt=False,
+            checkpoint_storage_use_zarr3=False,
+        )
+        with contextlib.ExitStack() as stack:
+          stack.enter_context(mock.patch.object(to_maxtext.pyconfig, "initialize", return_value=fake_cfg))
+          stack.enter_context(mock.patch.object(to_maxtext.max_utils, "print_system_information"))
+          stack.enter_context(mock.patch.dict(to_maxtext.HF_IDS, {model_name: model_dir}))
+          stack.enter_context(mock.patch.dict(to_maxtext.HF_MODEL_CONFIGS, {model_name: fake_hf_cfg}))
+          stack.enter_context(
+              mock.patch.dict(to_maxtext.PARAM_MAPPING, {model_name: lambda *_a, **_kw: {mt_key: hf_key}})
+          )
+          stack.enter_context(mock.patch.dict(to_maxtext.HOOK_FNS, {model_name: lambda *_a, **_kw: {}}))
+          info_spy = stack.enter_context(
+              mock.patch.object(
+                  to_maxtext,
+                  "get_maxtext_model_info",
+                  return_value=({mt_key: (0, (128, 128))}, jax.tree_util.tree_structure([0])),
+              )
+          )
+          stack.enter_context(
+              mock.patch.object(
+                  to_maxtext,
+                  "save_weights_to_checkpoint",
+                  side_effect=lambda _d, params, *_a, **_kw: captured.append(np.asarray(params[0])),
+              )
+          )
+          if torch_none:
+            stack.enter_context(mock.patch.object(to_maxtext, "torch", None))
+          try:
+            to_maxtext.main(["", f"model_name={model_name}"], lazy_load_tensors=lazy, save_dtype=save_dtype)
+          finally:
+            last_info_calls.append(info_spy.call_count)
+        return captured[0]
+
+      for model_name in ("glm5.1-744b", "glm5.2-744b"):
+        for lazy in (True, False):
+          with self.subTest(model_name=model_name, lazy=lazy):
+            arr = _run(model_name, lazy=lazy)
+            self.assertEqual(arr.dtype, ml_dtypes.bfloat16)
+            np.testing.assert_allclose(arr.astype(np.float32), 0.5)
+
+      if torch is not None:
+        for lazy in (True, False):
+          with self.subTest(torch_lazy=lazy):
+            arr_pt = _run("glm5.1-744b", lazy=lazy, torch_none=False)
+            self.assertEqual(arr_pt.dtype, ml_dtypes.bfloat16)
+            np.testing.assert_allclose(arr_pt.astype(np.float32), 0.5)
+
+      # Unlisted model stays unwrapped (weight is not multiplied by 0.25), and torch-less FP8/f32 cast to bf16.
+      unlisted = _run("qwen3-0.6b", lazy=True)
+      self.assertEqual(unlisted.dtype, ml_dtypes.bfloat16)
+      np.testing.assert_allclose(unlisted.astype(np.float32), 2.0)
+      for lazy in (True, False):
+        with self.subTest(norm_cast_lazy=lazy):
+          norm_arr = _run("glm5.1-744b", lazy=lazy, hf_key="layer.norm.weight")
+          self.assertEqual(norm_arr.dtype, ml_dtypes.bfloat16)
+
+      # Shared indexer layer: mismatched scale is not swallowed, and missing layer 3 resolves FP8 donor layer 1 -> 0.5.
+      for lazy in (True, False):
+        with self.subTest(index_share_lazy=lazy):
+          with self.assertRaisesRegex(ValueError, "weight_scale_inv shape"):
+            _run(
+                "glm5.2-744b",
+                lazy=lazy,
+                hf_key="model.layers.2.self_attn.indexer.wq_b.weight",
+                use_index_share=True,
+            )
+          shared = _run(
+              "glm5.2-744b",
+              lazy=lazy,
+              hf_key="model.layers.3.self_attn.indexer.wq_b.weight",
+              use_index_share=True,
+          )
+          self.assertEqual(shared.dtype, ml_dtypes.bfloat16)
+          np.testing.assert_allclose(shared.astype(np.float32), 0.5)
+      # pylint: disable=protected-access
+      with self.assertRaisesRegex(ValueError, "weight_scale_inv shape"):
+        to_maxtext._resolve_shared_indexer_tensor(
+            "model.layers.3.self_attn.indexer.wq_b.weight",
+            mock.Mock(side_effect=ValueError("weight_scale_inv shape")),
+            config=types.SimpleNamespace(use_index_share=True, index_share_pattern="FFSS", num_decoder_layers=4),
+        )
+      # pylint: enable=protected-access
+
+      # Disallowed save_dtype fails fast before get_maxtext_model_info and eager load_hf_dict_from_safetensors.
+      single_fp8_dir = os.path.join(tmpdir, "single_fp8")
+      os.makedirs(single_fp8_dir)
+      _write_raw_safetensors(os.path.join(single_fp8_dir, "model.safetensors"), tensors)
+      for model_dir_label, model_dir in (("indexed", hf_dir), ("single_file", single_fp8_dir)):
+        for lazy in (True, False):
+          with (
+              self.subTest(upfront_reject=model_dir_label, lazy=lazy),
+              mock.patch.object(
+                  to_maxtext, "load_hf_dict_from_safetensors", side_effect=AssertionError("loaded eagerly")
+              ),
+              self.assertRaisesRegex(ValueError, "cannot be saved as float8_e4m3fn"),
+          ):
+            _run("glm5.1-744b", lazy=lazy, save_dtype="float8_e4m3fn", model_dir=model_dir)
+          self.assertEqual(last_info_calls, [0])
+
+      # Remote eager pre-check downloads only model.safetensors.index.json and rejects before snapshot_download.
+      with (
+          mock.patch.object(
+              to_maxtext, "hf_hub_download", return_value=os.path.join(hf_dir, "model.safetensors.index.json")
+          ) as idx_dl_spy,
+          mock.patch.object(to_maxtext, "load_hf_dict_from_safetensors", side_effect=AssertionError("loaded eagerly")),
+          self.assertRaisesRegex(ValueError, "cannot be saved as float8_e4m3fn"),
+      ):
+        _run("glm5.1-744b", lazy=False, save_dtype="float8_e4m3fn", model_dir="org/glm5-fp8")
+      self.assertEqual(idx_dl_spy.call_count, 1)
+      self.assertEqual(last_info_calls, [0])
+
+      # Unindexed local shard without model.safetensors is rejected upfront before eager loading or model info.
+      unindexed_dir = os.path.join(tmpdir, "unindexed_fp8")
+      os.makedirs(unindexed_dir)
+      _write_raw_safetensors(os.path.join(unindexed_dir, "model-00001-of-00001.safetensors"), tensors)
+      with (
+          mock.patch.object(to_maxtext, "load_hf_dict_from_safetensors", side_effect=AssertionError("loaded eagerly")),
+          self.assertRaisesRegex(ValueError, "cannot be saved as float8_e4m3fn"),
+      ):
+        _run("glm5.1-744b", lazy=False, save_dtype="float8_e4m3fn", model_dir=unindexed_dir)
+      self.assertEqual(last_info_calls, [0])
+
+      # Cross-shard (weight, weight_scale_inv) lookup under lazy=True.
+      xshard_dir = os.path.join(tmpdir, "cross_shard")
+      os.makedirs(xshard_dir)
+      _write_raw_safetensors(
+          os.path.join(xshard_dir, "model-00001-of-00002.safetensors"),
+          {"layer.q.weight": tensors["layer.q.weight"]},
+      )
+      _write_raw_safetensors(
+          os.path.join(xshard_dir, "model-00002-of-00002.safetensors"),
+          {"layer.q.weight_scale_inv": tensors["layer.q.weight_scale_inv"]},
+      )
+      with open(os.path.join(xshard_dir, "model.safetensors.index.json"), "w", encoding="utf-8") as f:
+        json.dump(
+            {
+                "weight_map": {
+                    "layer.q.weight": "model-00001-of-00002.safetensors",
+                    "layer.q.weight_scale_inv": "model-00002-of-00002.safetensors",
+                }
+            },
+            f,
+        )
+      xshard_arr = _run("glm5.1-744b", lazy=True, model_dir=xshard_dir)
+      self.assertEqual(xshard_arr.dtype, ml_dtypes.bfloat16)
+      np.testing.assert_allclose(xshard_arr.astype(np.float32), 0.5)
+
+      # save_dtype="float32" preserves float32 precision with a non-bfloat16-representable scale.
+      f32_dir = os.path.join(tmpdir, "f32_scale")
+      os.makedirs(f32_dir)
+      exact_scale = np.float32(0.1234567)
+      _write_raw_safetensors(
+          os.path.join(f32_dir, "model.safetensors"),
+          {
+              "layer.q.weight": ("F8_E4M3", np.full((128, 128), 2.0, dtype=ml_dtypes.float8_e4m3fn)),
+              "layer.q.weight_scale_inv": ("F32", np.array([[exact_scale]], dtype=np.float32)),
+          },
+      )
+      for lazy in (True, False):
+        with self.subTest(f32_exact_lazy=lazy):
+          f32_arr = _run("glm5.1-744b", lazy=lazy, save_dtype="float32", model_dir=f32_dir)
+          self.assertEqual(f32_arr.dtype, np.float32)
+          np.testing.assert_allclose(f32_arr, np.float32(2.0) * exact_scale, rtol=1e-7, atol=0.0)
+
+      # BF16-only checkpoint (no *.weight_scale_inv) is preserved when save_dtype="float8_e4m3fn".
+      bf16_dir = os.path.join(tmpdir, "bf16_only")
+      os.makedirs(bf16_dir)
+      _write_raw_safetensors(
+          os.path.join(bf16_dir, "model.safetensors"),
+          {"layer.norm.weight": ("BF16", np.full((128, 128), 1.5, dtype=ml_dtypes.bfloat16))},
+      )
+      for lazy in (True, False):
+        with self.subTest(bf16_only_lazy=lazy):
+          bf16_arr = _run(
+              "glm5.1-744b", lazy=lazy, save_dtype="float8_e4m3fn", hf_key="layer.norm.weight", model_dir=bf16_dir
+          )
+          self.assertEqual(bf16_arr.dtype, ml_dtypes.bfloat16)
+          np.testing.assert_allclose(bf16_arr.astype(np.float32), 1.5)
 
 
 if __name__ == "__main__":
