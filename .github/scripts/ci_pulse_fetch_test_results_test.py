@@ -307,6 +307,78 @@ class FetchTest(unittest.TestCase):
         self.assertEqual(fetch.main(["--repo", REPO, "--out", str(self.out.parent / "again")]), 1)
     self.assertIn("answered HTTP 403", log.getvalue())
 
+  def test_prefers_merged_artifact_over_per_worker_zips(self):
+    self.github.add_run(101, minutes_ago=30)
+    self.github.add_artifact(101, 1, "test-results-cpu-unit-1-101", b"worker1")
+    self.github.add_artifact(101, 2, "test-results-cpu-unit-2-101", b"worker2")
+    self.github.add_artifact(101, 3, "merged-test-results-101", b"all-workers")
+    self.github.add_artifact(101, 4, "merged-test-results-1011", b"other-run")
+    counts = self.fetch()
+    self.assert_files(["101/attempt-1.done", f"101/{zip_name(b'all-workers')}"])
+    self.assertEqual(self.downloads(), [f"{API}/artifacts/3/zip"])
+    self.assertEqual((counts["runs"], counts["zips"], counts["bytes"]), (1, 1, len(b"all-workers")))
+
+  def test_falls_back_to_per_worker_zips_when_merged_is_unusable(self):
+    self.github.add_run(101, minutes_ago=40)
+    self.github.add_artifact(101, 1, "merged-test-results-101", b"exp", expired=True)
+    self.github.add_artifact(101, 2, "test-results-cpu-unit-1-101", b"w1")
+    self.github.add_run(102, minutes_ago=30)
+    self.github.add_artifact(102, 3, "merged-test-results-102", b"nodig", digest=None)
+    self.github.add_artifact(102, 4, "test-results-cpu-unit-1-102", b"w2")
+    self.github.add_run(103, minutes_ago=20)
+    self.github.add_artifact(103, 5, "merged-test-results-103", b"big", size_in_bytes=fetch.MAX_ARTIFACT_BYTES + 1)
+    self.github.add_artifact(103, 6, "test-results-cpu-unit-1-103", b"w3")
+    self.fetch()
+    self.assert_files(
+        [
+            "101/attempt-1.done",
+            f"101/{zip_name(b'w1')}",
+            "102/attempt-1.done",
+            f"102/{zip_name(b'w2')}",
+            "103/attempt-1.done",
+            f"103/{zip_name(b'w3')}",
+        ]
+    )
+    self.assertEqual(self.downloads(), [f"{API}/artifacts/2/zip", f"{API}/artifacts/4/zip", f"{API}/artifacts/6/zip"])
+    self.assertEqual(self.log.count("::warning::"), 3)
+
+  def test_falls_back_to_per_worker_zips_when_merged_download_fails(self):
+    self.github.add_run(101, minutes_ago=30)
+    self.github.add_artifact(101, 1, "merged-test-results-101", b"gone")
+    self.github.add_artifact(101, 2, "test-results-cpu-unit-1-101", b"fallback1")
+    self.github.add_run(102, minutes_ago=20)
+    self.github.add_artifact(102, 3, "merged-test-results-102", b"corrupt", digest="sha256:" + "0" * 64)
+    self.github.add_artifact(102, 4, "test-results-cpu-unit-1-102", b"fallback2")
+    self.github.failures = [(f"{API}/artifacts/1/zip", http_error(f"{API}/artifacts/1/zip", 410))]
+    self.fetch()
+    self.assert_files(
+        [
+            "101/attempt-1.done",
+            f"101/{zip_name(b'fallback1')}",
+            "102/attempt-1.done",
+            f"102/{zip_name(b'fallback2')}",
+        ]
+    )
+    self.assertEqual(
+        self.downloads(),
+        [f"{API}/artifacts/1/zip", f"{API}/artifacts/2/zip", f"{API}/artifacts/3/zip", f"{API}/artifacts/4/zip"],
+    )
+    self.assertIn("HTTP 410", self.log)
+    self.assertIn("not the listed digest", self.log)
+
+  def test_merged_artifact_name_does_not_match_track_performance_download_pattern(self):
+    # A re-run of track_performance downloads `pattern: test-results-*-<run_id>`; the merged upload
+    # must use a distinct prefix so attempt 2 never pulls attempt 1's merged zip back in, and must
+    # gate on `success()` (never `!cancelled()`) so a failed download never uploads partial XMLs.
+    track = (_SCRIPTS_DIR.parent / "workflows" / "track_performance.yml").read_text(encoding="utf-8")
+    dl = re.search(r"pattern:\s*(\S+)", track).group(1)
+    up = re.search(r"name:\s*(merged-test-results-\S+)", track).group(1)
+    self.assertFalse(up.startswith(dl.split("*")[0]))
+    step = re.search(r"- name: Upload merged test results\n(.*?)\n\s*- name:", track, re.DOTALL).group(1)
+    if_line = re.search(r"^\s*if:\s*(.+)$", step, re.MULTILINE).group(1)
+    self.assertIn("success()", if_line)
+    self.assertNotIn("!cancelled()", if_line)
+
   def test_main_reports_a_fetch_that_stopped_early(self):
     self.github.failures = [(f"{API}/workflows/", http_error(API, 403, {"x-ratelimit-remaining": "0"}))]
     output = self.out.parent / "output"
