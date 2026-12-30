@@ -33,7 +33,7 @@ on:
   workflow_dispatch:
     inputs:
       maxtext_sha:
-        description: 'Optional MaxText commit SHA to build and validate as a Release Candidate (defaults to HEAD of main).'
+        description: 'Optional MaxText commit SHA on main to build and validate as a Release Candidate (defaults to HEAD of main).'
         required: false
         type: string
       repository_name:
@@ -66,15 +66,25 @@ jobs:
       - name: Checkout MaxText
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
-          ref: ${{ inputs.maxtext_sha || github.ref }}
+          ref: ${{ inputs.maxtext_sha || 'refs/heads/main' }}
           fetch-depth: 1
           persist-credentials: false
       - name: Resolve SHA
         id: vars
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
           MAXTEXT_SHA=$(git rev-parse HEAD)
           SHORT_SHA=$(git rev-parse --short=7 HEAD)
+          # Release Candidate images are built and pushed with the image builders' credentials, so only build commits
+          # that are already on main. Comparing MAXTEXT_SHA...refs/heads/main yields "ahead" or "identical" exactly then.
+          STATUS=$(timeout 30 gh api "repos/${GITHUB_REPOSITORY}/compare/${MAXTEXT_SHA}...refs/heads/main?per_page=1" --jq .status)
+          if [[ "${STATUS}" != "ahead" && "${STATUS}" != "identical" ]]; then
+            echo "::error::MaxText SHA ${MAXTEXT_SHA} is not on main (compare status: ${STATUS}). Release Candidates are only built from main."
+            exit 1
+          fi
           echo "Using MaxText SHA: ${MAXTEXT_SHA}"
           {
             echo "maxtext_sha=${MAXTEXT_SHA}"
